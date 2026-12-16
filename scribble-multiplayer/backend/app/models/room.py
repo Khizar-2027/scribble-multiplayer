@@ -34,7 +34,12 @@ class Room(Base):
     )
 
     host_membership_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("room_memberships.id", ondelete="SET NULL"),
+        ForeignKey(
+            "room_memberships.id",
+            ondelete="SET NULL",
+            name="fk_rooms_host_membership_id",
+            use_alter=True,
+        ),
         nullable=True,
     )
 
