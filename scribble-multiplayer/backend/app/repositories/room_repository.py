@@ -46,3 +46,16 @@ async def delete_room(
 ) -> None:
     await session.delete(room)
     await session.flush()
+
+async def get_room_by_code_for_update(
+    session: AsyncSession,
+    room_code: str,
+) -> Room | None:
+    statement = (
+        select(Room)
+        .where(Room.code == room_code)
+        .with_for_update()
+    )
+
+    result = await session.execute(statement)
+    return result.scalar_one_or_none()

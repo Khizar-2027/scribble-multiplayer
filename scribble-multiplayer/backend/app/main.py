@@ -4,6 +4,8 @@ from app.db.session import engine
 from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import get_settings, Settings
 
+from app.api.v1.rooms import router as rooms_router
+
 app = FastAPI(
     title = get_settings().APP_NAME,
     debug = get_settings().DEBUG,
@@ -16,6 +18,8 @@ app.add_middleware(
     allow_methods = ["*"],
     allow_headers = ["*"],
 )
+
+app.include_router(rooms_router)
 
 @app.get("/info")
 async def info(settings: Settings = Depends(get_settings)):
@@ -34,10 +38,15 @@ async def health():
     return {"status": "healthy"}
 
 @app.get("/health/ready")
-def ready():
+async def ready():
     try:
-        with engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+
         return {"status": "ready"}
+
     except Exception:
-        raise HTTPException(status_code=503, detail="Service Unavailable")  
+        raise HTTPException(
+            status_code=503,
+            detail="Service Unavailable",
+        )
