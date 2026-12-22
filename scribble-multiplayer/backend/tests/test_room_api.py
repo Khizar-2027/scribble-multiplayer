@@ -1,4 +1,3 @@
-
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
@@ -45,13 +44,16 @@ async def test_complete_room_lifecycle(api_client):
         assert create_response.status_code == 201
 
         created_room = create_response.json()
-
         room_code = created_room["room_code"]
 
         assert created_room["host"]["display_name"] == "Host Player"
         assert created_room["host"]["is_host"] is True
         assert created_room["player_count"] == 1
         assert created_room["session_token"]
+
+        # Security: raw token is returned, hash is never exposed.
+        assert "session_token" in created_room
+        assert "session_token_hash" not in str(created_room)
 
         # 2. Host retrieves room details.
         details_response = await client.get(
@@ -64,6 +66,10 @@ async def test_complete_room_lifecycle(api_client):
 
         assert details["player_count"] == 1
         assert details["players"][0]["display_name"] == "Host Player"
+
+        # Room details must not expose credentials.
+        assert "session_token" not in str(details)
+        assert "session_token_hash" not in str(details)
 
         # 3. Another player joins.
         join_response = await client.post(
@@ -80,6 +86,10 @@ async def test_complete_room_lifecycle(api_client):
         assert joined_player["player_count"] == 2
         assert joined_player["session_token"]
 
+        # Security: raw token is returned, hash is never exposed.
+        assert "session_token" in joined_player
+        assert "session_token_hash" not in str(joined_player)
+
         # 4. Verify that both players appear in room details.
         updated_details_response = await client.get(
             f"/api/v1/rooms/{room_code}"
@@ -90,6 +100,10 @@ async def test_complete_room_lifecycle(api_client):
         updated_details = updated_details_response.json()
 
         assert updated_details["player_count"] == 2
+
+        # No credentials in room details.
+        assert "session_token" not in str(updated_details)
+        assert "session_token_hash" not in str(updated_details)
 
         player_names = [
             player["display_name"]
@@ -143,4 +157,4 @@ async def test_full_room_rejects_additional_player(api_client):
         )
 
         assert third_response.status_code == 409
-        assert third_response.json()["detail"] == "Room is full"
+        assert third_response.json()["detail"] == "Room is full."

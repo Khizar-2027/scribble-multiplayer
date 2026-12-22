@@ -10,6 +10,13 @@ from app.schemas.room import (
     RoomJoinResponse,
     RoomDetailsResponse,
 )
+
+from app.core.exceptions import (
+    RoomNotFoundError,
+    RoomFullError,
+    RoomClosedError,
+)
+
 from app.schemas.player import PlayerResponse
 from app.services.room_service import (
     create_room_with_host,
@@ -85,12 +92,13 @@ async def join_room_endpoint(
             room_code=code.upper(),
             display_name=request.display_name,
         )
-    except LookupError as exc:
+    except RoomNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         )
-    except ValueError as exc:
+
+    except (RoomFullError, RoomClosedError) as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),

@@ -23,6 +23,12 @@ from app.services.room_service import create_room_with_host
 from app.repositories.room_repository import get_room_by_code
 from app.repositories.membership_repository import get_memberships_by_room_id
 
+from app.core.exceptions import (
+    RoomNotFoundError,
+    RoomFullError,
+    RoomClosedError,
+)
+
 @pytest.mark.asyncio
 async def test_create_room_with_host(db_session, monkeypatch):
     monkeypatch.setattr(
@@ -165,7 +171,7 @@ async def test_join_room_successfully(db_session):
 
 @pytest.mark.asyncio
 async def test_join_nonexistent_room(db_session):
-    with pytest.raises(LookupError, match="Room not found"):
+    with pytest.raises(RoomNotFoundError, match="Room not found"):
         await room_service.join_room(
             session=db_session,
             room_code="NOTFND",
@@ -189,7 +195,7 @@ async def test_join_full_room(db_session):
     )
 
     # A third player must not be allowed.
-    with pytest.raises(ValueError, match="Room is full"):
+    with pytest.raises(RoomFullError, match="Room is full."):
         await room_service.join_room(
             session=db_session,
             room_code=room.code,
@@ -208,7 +214,7 @@ async def test_join_closed_room(db_session):
     room.status = "closed"
     await db_session.commit()
 
-    with pytest.raises(ValueError, match="not accepting players"):
+    with pytest.raises(RoomClosedError, match="not accepting players"):
         await room_service.join_room(
             session=db_session,
             room_code=room.code,
@@ -253,7 +259,7 @@ async def test_get_room_details(db_session):
 
 @pytest.mark.asyncio
 async def test_get_details_for_nonexistent_room(db_session):
-    with pytest.raises(LookupError, match="Room not found"):
+    with pytest.raises(RoomNotFoundError, match="Room not found"):
         await room_service.get_room_details(
             session=db_session,
             room_code="NOTFND",
@@ -302,14 +308,15 @@ async def test_concurrent_joins_respect_room_capacity(test_engine):
         if isinstance(result, tuple)
     ]
 
+    
     failed_joins = [
         result for result in results
-        if isinstance(result, ValueError)
+        if isinstance(result, RoomFullError)
     ]
 
     assert len(successful_joins) == 1
     assert len(failed_joins) == 1
-    assert str(failed_joins[0]) == "Room is full"
+    assert str(failed_joins[0]) == "Room is full."
 
     # Step 5: Verify the final database state.
     async with TestSessionLocal() as session:

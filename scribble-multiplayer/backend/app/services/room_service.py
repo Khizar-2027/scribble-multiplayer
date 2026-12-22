@@ -1,4 +1,6 @@
+
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import IntegrityError
 
 from app.models.room import Room
 from app.models.room_membership import RoomMembership
@@ -6,16 +8,27 @@ from app.models.room_membership import RoomMembership
 from app.schemas.room import RoomDetailsResponse
 from app.schemas.player import PlayerResponse
 
-from app.repositories.room_repository import get_room_by_code, get_room_by_code_for_update, create_room
-from app.repositories.membership_repository import create_membership, get_memberships_by_room_id
+from app.repositories.room_repository import (
+    get_room_by_code,
+    get_room_by_code_for_update,
+    create_room,
+)
 
-from sqlalchemy.exc import IntegrityError
+from app.repositories.membership_repository import (
+    create_membership,
+    get_memberships_by_room_id,
+)
 
+from app.core.exceptions import (
+    RoomNotFoundError,
+    RoomFullError,
+    RoomClosedError,
+)
 
 import secrets
 import string
-
 import hashlib
+
 
 async def create_room_with_host(
     session: AsyncSession,
@@ -81,13 +94,16 @@ async def create_room_with_host(
 
     raise RuntimeError("Room creation failed.")
 
+
 async def join_room(
     session: AsyncSession,
     room_code: str,
     display_name: str,
 ) -> tuple[Room, RoomMembership, str]:
 
-    if not 2 <= len(display_name.strip()) <= 20:
+    display_name = display_name.strip()
+
+    if not 2 <= len(display_name) <= 20:
         raise ValueError("Display name must be between 2 and 20 characters.")
 
     raw_token = generate_session_token()
@@ -101,10 +117,10 @@ async def join_room(
         )
 
         if room is None:
-            raise LookupError("Room not found")
+            raise RoomNotFoundError("Room not found.")
 
         if room.status != "waiting":
-            raise ValueError("This room is not accepting players")
+            raise RoomClosedError("This room is not accepting players.")
 
         memberships = await get_memberships_by_room_id(
             session,
@@ -118,11 +134,11 @@ async def join_room(
         ]
 
         if len(active_memberships) >= room.max_players:
-            raise ValueError("Room is full")
+            raise RoomFullError("Room is full.")
 
         membership = RoomMembership(
-            room_id = room.id,
-            display_name=display_name.strip(),
+            room_id=room.id,
+            display_name=display_name,
             session_token_hash=token_hash,
             status="connected",
         )
@@ -131,17 +147,21 @@ async def join_room(
 
     return room, membership, raw_token
 
+
 async def get_room_details(
-        session:AsyncSession,
-        room_code: str,
+    session: AsyncSession,
+    room_code: str,
 ) -> RoomDetailsResponse:
 
     room = await get_room_by_code(session, room_code)
 
     if room is None:
-        raise LookupError("Room not found")
+        raise RoomNotFoundError("Room not found.")
 
-    memberships = await get_memberships_by_room_id(session, room.id)
+    memberships = await get_memberships_by_room_id(
+        session,
+        room.id,
+    )
 
     active_memberships = [
         membership
@@ -163,10 +183,12 @@ async def get_room_details(
         status=room.status,
         max_players=room.max_players,
         player_count=len(players),
-        players=players
+        players=players,
     )
 
+
 def is_room_code_collision(exc: IntegrityError) -> bool:
+
     original_error = exc.orig
 
     # SQLAlchemy's asyncpg adapter may wrap the actual driver exception.
@@ -175,6 +197,7 @@ def is_room_code_collision(exc: IntegrityError) -> bool:
     errors = [original_error, driver_error]
 
     for error in errors:
+
         if error is None:
             continue
 
@@ -199,19 +222,24 @@ def is_room_code_collision(exc: IntegrityError) -> bool:
 
     return False
 
+
 def generate_room_code() -> str:
-    character = string.ascii_uppercase + string.digits
+
+    characters = string.ascii_uppercase + string.digits
 
     return "".join(
-        secrets.choice(character)
+        secrets.choice(characters)
         for _ in range(6)
     )
 
+
 async def generate_unique_room_code(
-        session: AsyncSession,
-        max_attempts: int = 5,
+    session: AsyncSession,
+    max_attempts: int = 5,
 ) -> str:
+
     for _ in range(max_attempts):
+
         room_code = generate_room_code()
 
         existing_room = await get_room_by_code(
@@ -222,11 +250,14 @@ async def generate_unique_room_code(
         if existing_room is None:
             return room_code
 
-    raise RuntimeError("Unable to generate a unique room-code.")
+    raise RuntimeError("Unable to generate a unique room code.")
 
 
 def generate_session_token() -> str:
+
     return secrets.token_urlsafe(32)
 
+
 def hash_session_token(token: str) -> str:
+
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
