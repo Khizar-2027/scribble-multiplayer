@@ -2,7 +2,19 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_db
+from app.schemas.room import RoomLeaveResponse
+
+from app.services.room_service import leave_room
+
+import uuid
+
+from app.services.room_service import reconnect_room_member
+
+from app.api.deps import (
+    get_db,
+    get_authenticated_membership
+    )
+
 from app.schemas.room import (
     RoomCreateRequest,
     RoomCreateResponse,
@@ -15,6 +27,15 @@ from app.core.exceptions import (
     RoomNotFoundError,
     RoomFullError,
     RoomClosedError,
+    MembershipNotFoundError,
+    MembershipAlreadyLeftError,
+)
+
+from app.schemas.room import HostTransferRequest
+from app.services.room_service import transfer_room_host
+from app.core.exceptions import (
+    HostTransferForbiddenError,
+    InvalidHostTransferTargetError,
 )
 
 from app.schemas.player import PlayerResponse
@@ -67,6 +88,7 @@ async def create_room(
         room_code=room.code,
         room_status=room.status,
         host=PlayerResponse(
+            membership_id=host.id,
             display_name=host.display_name,
             status=host.status,
             is_host=True,
@@ -115,6 +137,7 @@ async def join_room_endpoint(
         room_code=room.code,
         room_status=room.status,
         player=PlayerResponse(
+            membership_id=membership.id,
             display_name=membership.display_name,
             status=membership.status,
             is_host=False,
@@ -142,3 +165,104 @@ async def get_room(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         )
+
+@router.post(
+    "/{code}/leave",
+    response_model=RoomLeaveResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def leave_room_endpoint(
+    code: str,
+    membership_id: uuid.UUID = Depends(
+        get_authenticated_membership
+    ),
+    session: AsyncSession = Depends(get_db),
+):
+    try:
+        return await leave_room(
+            session=session,
+            room_code=code,
+            membership_id=membership_id,
+        )
+
+    except RoomNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc)
+        )
+
+    except MembershipNotFoundError as exc:
+        raise HTTPException
+
+@router.patch("/{code}/host")
+async def transfer_room_host_endpoint(
+    code: str,
+    request: HostTransferRequest,
+    membership_id: uuid.UUID = Depends(get_authenticated_membership),
+    session: AsyncSession = Depends(get_db),
+):
+    try:
+        await transfer_room_host(
+            session=session,
+            room_code=code,
+            current_membership_id=membership_id,
+            target_membership_id=request.target_membership_id,
+        )
+
+        return {
+            "room_code": code,
+            "host_membership_id": request.target_membership_id,
+            "message": "Host ownership transferred successfully.",
+        }
+
+    except RoomNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        )
+
+    except HostTransferForbiddenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        )
+
+    except InvalidHostTransferTargetError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        )
+
+
+@router.post(
+    "/{code}/reconnect",
+    response_model=RoomDetailsResponse,
+)
+async def reconnect_room_endpoint(
+    code: str,
+    membership_id: uuid.UUID = Depends(get_authenticated_membership),
+    session: AsyncSession = Depends(get_db),
+):
+    try:
+        await reconnect_room_member(
+            session=session,
+            room_code=code,
+            membership_id=membership_id,
+        )
+
+        return await get_room_details(
+            session=session,
+            room_code=code,
+        )
+
+    except RoomNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    except MembershipNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    except MembershipAlreadyLeftError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+    except RoomClosedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))

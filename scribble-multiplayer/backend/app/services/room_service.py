@@ -2,6 +2,16 @@
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
 
+import uuid
+from app.core.exceptions import (
+    HostTransferForbiddenError,
+    InvalidHostTransferTargetError,
+)
+
+from app.repositories.game_repository import (
+    has_unfinished_game_for_room,
+)
+
 from app.models.room import Room
 from app.models.room_membership import RoomMembership
 
@@ -24,6 +34,21 @@ from app.core.exceptions import (
     RoomFullError,
     RoomClosedError,
 )
+
+from datetime import datetime, timezone
+
+from app.core.exceptions import (
+    RoomNotFoundError,
+    MembershipNotFoundError,
+    MembershipAlreadyLeftError,
+)
+
+from app.repositories.membership_repository import (
+    get_memberships_by_room_id,
+    get_membership_by_id_for_room,
+)
+
+from app.schemas.room import RoomLeaveResponse
 
 import secrets
 import string
@@ -171,11 +196,13 @@ async def get_room_details(
 
     players = [
         PlayerResponse(
+            membership_id=membership.id,
             display_name=membership.display_name,
             status=membership.status,
             is_host=membership.id == room.host_membership_id,
         )
-        for membership in active_memberships
+        for membership in memberships
+        if membership.status != "left"
     ]
 
     return RoomDetailsResponse(
@@ -261,3 +288,230 @@ def generate_session_token() -> str:
 def hash_session_token(token: str) -> str:
 
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+async def leave_room(
+    session: AsyncSession,
+    room_code: str,
+    membership_id: uuid.UUID,
+) -> RoomLeaveResponse:
+
+    async with session.begin():
+
+        # 1. Lock the room before changing membership or host state.
+        room = await get_room_by_code_for_update(
+            session=session,
+            room_code=room_code,
+        )
+
+        if room is None:
+            raise RoomNotFoundError("Room not found.")
+
+        # 2. Retrieve the authenticated membership again.
+        membership = await get_membership_by_id_for_room(
+            session=session,
+            membership_id=membership_id,
+            room_id=room.id,
+        )
+
+        if membership is None:
+            raise MembershipNotFoundError(
+                "Membership does not belong to this room."
+            )
+
+        if membership.status == "left":
+            raise MembershipAlreadyLeftError(
+                "You have already left this room."
+            )
+
+        # 3. Mark the membership as permanently left.
+        membership.status = "left"
+        membership.left_at = datetime.now(timezone.utc)
+
+        await session.flush()
+
+        # 4. Reassign host if the departing player was the host.
+        host_reassigned = False
+
+        if room.host_membership_id == membership.id:
+
+            memberships = await get_memberships_by_room_id(
+                session=session,
+                room_id=room.id,
+            )
+
+            eligible_players = [
+                player
+                for player in memberships
+                if player.status == "connected"
+                and player.id != membership.id
+            ]
+
+            # Deterministic selection:
+            # earliest join time, then UUID as a tie-breaker.
+            eligible_players.sort(
+                key=lambda player: (
+                    player.joined_at,
+                    str(player.id),
+                )
+            )
+
+            if eligible_players:
+                room.host_membership_id = eligible_players[0].id
+                host_reassigned = True
+            else:
+                room.host_membership_id = None
+
+        # 5. Determine whether the room is eligible for cleanup.
+        remaining_memberships = await get_memberships_by_room_id(
+            session=session,
+            room_id=room.id,
+        )
+
+
+        no_active_members = not any(
+            player.status != "left"
+            for player in remaining_memberships
+        )
+
+        has_unfinished_game = await has_unfinished_game_for_room(
+            session=session,
+            room_id=room.id,
+        )
+
+        cleanup_eligible = (
+            no_active_members
+            and not has_unfinished_game
+        )
+
+        await session.flush()
+
+        return RoomLeaveResponse(
+            room_code=room.code,
+            membership_status="left",
+            host_reassigned=host_reassigned,
+            cleanup_eligible=cleanup_eligible,
+        )
+
+
+async def transfer_room_host(
+    session: AsyncSession,
+    room_code: str,
+    current_membership_id: uuid.UUID,
+    target_membership_id: uuid.UUID,
+) -> Room:
+    async with session.begin():
+
+        room = await get_room_by_code_for_update(
+            session=session,
+            room_code=room_code,
+        )
+
+        if room is None:
+            raise RoomNotFoundError("Room not found.")
+
+        # Only the current host can transfer ownership.
+        if room.host_membership_id != current_membership_id:
+            raise HostTransferForbiddenError(
+                "Only the current host can transfer ownership."
+            )
+
+        # Find the target inside this room.
+        target = await get_membership_by_id_for_room(
+            session=session,
+            membership_id=target_membership_id,
+            room_id=room.id,
+        )
+
+        if target is None or target.status != "connected":
+            raise InvalidHostTransferTargetError(
+                "Target player must be a connected member of this room."
+            )
+
+        if target.id == current_membership_id:
+            raise InvalidHostTransferTargetError(
+                "You are already the host."
+            )
+
+        room.host_membership_id = target.id
+
+        await session.flush()
+
+        return room
+
+
+async def disconnect_room_member(
+    session: AsyncSession,
+    room_code: str,
+    membership_id: uuid.UUID,
+) -> None:
+    async with session.begin():
+        room = await get_room_by_code_for_update(
+            session=session,
+            room_code=room_code,
+        )
+
+        if room is None:
+            raise RoomNotFoundError("Room not found.")
+
+        membership = await get_membership_by_id_for_room(
+            session=session,
+            membership_id=membership_id,
+            room_id=room.id,
+        )
+
+        if membership is None:
+            raise MembershipNotFoundError(
+                "Membership does not belong to this room."
+            )
+
+        # A delayed disconnect event must not undo a permanent leave.
+        if membership.status == "left":
+            return
+
+        # Preserve the original disconnect timestamp on repeated events.
+        if membership.status == "connected":
+            membership.status = "disconnected"
+            membership.disconnected_at = datetime.now(timezone.utc)
+
+        await session.flush()
+
+
+async def reconnect_room_member(
+    session: AsyncSession,
+    room_code: str,
+    membership_id: uuid.UUID,
+) -> RoomMembership:
+    async with session.begin():
+        room = await get_room_by_code_for_update(
+            session=session,
+            room_code=room_code,
+        )
+
+        if room is None:
+            raise RoomNotFoundError("Room not found.")
+
+        if room.status == "closed":
+            raise RoomClosedError("This room is closed.")
+
+        membership = await get_membership_by_id_for_room(
+            session=session,
+            membership_id=membership_id,
+            room_id=room.id,
+        )
+
+        if membership is None:
+            raise MembershipNotFoundError(
+                "Membership does not belong to this room."
+            )
+
+        if membership.status == "left":
+            raise MembershipAlreadyLeftError(
+                "A departed player cannot reconnect."
+            )
+
+        membership.status = "connected"
+        membership.disconnected_at = None
+
+        await session.flush()
+
+        return membership

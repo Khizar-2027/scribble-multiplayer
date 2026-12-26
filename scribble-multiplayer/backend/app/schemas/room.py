@@ -1,8 +1,11 @@
 from pydantic import BaseModel, Field, field_validator
 from typing import Literal
+import uuid
 
 from app.schemas.player import PlayerResponse
 
+class HostTransferRequest(BaseModel):
+    target_membership_id: uuid.UUID
 
 class RoomCreateRequest(BaseModel):
     display_name: str = Field(min_length=2, max_length=20)
@@ -56,3 +59,9 @@ class RoomDetailsResponse(BaseModel):
     max_players: int
     player_count: int
     players: list[PlayerResponse]
+
+class RoomLeaveResponse(BaseModel):
+    room_code: str
+    membership_status: Literal["left"]
+    host_reassigned: bool
+    cleanup_eligible: bool
