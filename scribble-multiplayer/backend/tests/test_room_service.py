@@ -3,6 +3,13 @@ import pytest
 
 from sqlalchemy import select, func
 
+from app.services.room_service import (
+    create_room_with_host,
+    join_room,
+    get_room_by_code,
+    leave_room,
+)
+
 import app.services.room_service as room_service
 
 from app.models.room import Room
@@ -330,6 +337,95 @@ async def test_concurrent_joins_respect_room_capacity(test_engine):
 
         assert len(memberships) == 2
 
+
+@pytest.mark.asyncio
+async def test_concurrent_host_departure_and_player_join(test_engine):
+
+    TestSessionLocal = async_sessionmaker(
+        bind=test_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+
+    # Step 1: Create a room with three available player slots.
+    async with TestSessionLocal() as session:
+        room, _ = await create_room_with_host(
+            session=session,
+            host_display_name="Host",
+            max_players=3,
+        )
+
+        room_code = room.code
+        original_host_id = room.host_membership_id
+
+        _, second_player, _ = await join_room(
+            session=session,
+            room_code=room_code,
+            display_name="Second Player",
+        )
+
+        second_player_id = second_player.id
+
+    # Step 2: Define the two concurrent operations.
+    async def attempt_host_departure():
+        async with TestSessionLocal() as session:
+            return await leave_room(
+                session=session,
+                room_code=room_code,
+                membership_id=original_host_id,
+            )
+
+    async def attempt_player_join():
+        async with TestSessionLocal() as session:
+            return await join_room(
+                session=session,
+                room_code=room_code,
+                display_name="Third Player",
+            )
+
+    # Step 3: Run both operations concurrently.
+    departure_result, join_result = await asyncio.gather(
+        attempt_host_departure(),
+        attempt_player_join(),
+    )
+
+    # Step 4: Verify the operations completed.
+    assert departure_result.membership_status == "left"
+
+    joined_room, third_player, _ = join_result
+
+    assert joined_room.code == room_code
+    assert third_player.display_name == "Third Player"
+    assert third_player.status == "connected"
+
+    # Step 5: Verify final database state using a fresh session.
+    async with TestSessionLocal() as session:
+        room = await get_room_by_code(
+            session=session,
+            room_code=room_code,
+        )
+
+        assert room.host_membership_id == second_player_id
+
+        statement = select(RoomMembership).where(
+            RoomMembership.room_id == room.id,
+            RoomMembership.status != "left",
+        )
+
+        result = await session.execute(statement)
+        active_memberships = result.scalars().all()
+
+        assert len(active_memberships) == 2
+
+        active_ids = {member.id for member in active_memberships}
+
+        assert second_player_id in active_ids
+        assert third_player.id in active_ids
+        assert original_host_id not in active_ids
+
+        assert room.host_membership_id in active_ids
+
+
 async def test_actual_room_code_collision_is_retried(
     db_session,
     monkeypatch,
@@ -377,3 +473,62 @@ async def test_actual_room_code_collision_is_retried(
 
     assert len(memberships) == 1
     assert memberships[0].display_name == "Second Host"
+
+@pytest.mark.asyncio
+async def test_host_transfer_rolls_back_on_database_error(
+    db_session,
+    monkeypatch,
+):
+    host, _ = await room_service.create_room_with_host(
+        session=db_session,
+        host_display_name="Original Host",
+    )
+
+    room_code = host.code
+    original_host_id = host.host_membership_id
+
+    _, new_host, _ = await room_service.join_room(
+        session=db_session,
+        room_code=room_code,
+        display_name="New Host",
+    )
+
+    original_flush = db_session.flush
+    should_fail = True
+
+    async def fail_after_host_update(*args, **kwargs):
+        nonlocal should_fail
+
+        if should_fail:
+            should_fail = False
+            raise IntegrityError(
+                "UPDATE",
+                {},
+                Exception("Simulated database failure"),
+            )
+
+        return await original_flush(*args, **kwargs)
+
+    monkeypatch.setattr(
+        db_session,
+        "flush",
+        fail_after_host_update,
+    )
+
+    with pytest.raises(IntegrityError):
+        await room_service.transfer_room_host(
+            session=db_session,
+            room_code=room_code,
+            current_membership_id=original_host_id,
+            target_membership_id=new_host.id,
+        )
+
+    await db_session.rollback()
+
+    room = await room_service.get_room_by_code(
+        session=db_session,
+        room_code=room_code,
+    )
+
+    assert room.host_membership_id == original_host_id
+

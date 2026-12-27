@@ -139,6 +139,7 @@ async def test_join_nonexistent_room_returns_404(api_client):
         assert response.status_code == 404
 
 
+
 @pytest.mark.asyncio
 async def test_full_room_rejects_additional_player(api_client):
     async with api_client as client:
@@ -163,8 +164,9 @@ async def test_full_room_rejects_additional_player(api_client):
         )
 
         assert second_response.status_code == 200
+        second_token = second_response.json()["session_token"]
 
-        # Third player must be rejected.
+        # Third player must initially be rejected.
         third_response = await client.post(
             f"/api/v1/rooms/{room_code}/join",
             json={"display_name": "Third Player"},
@@ -172,6 +174,44 @@ async def test_full_room_rejects_additional_player(api_client):
 
         assert third_response.status_code == 409
         assert third_response.json()["detail"] == "Room is full."
+
+        # Second player leaves the room.
+        leave_response = await client.post(
+            f"/api/v1/rooms/{room_code}/leave",
+            headers={
+                "Authorization": f"Bearer {second_token}"
+            },
+        )
+
+        assert leave_response.status_code == 200
+        assert leave_response.json()["membership_status"] == "left"
+
+        # Third player retries after the slot becomes available.
+        retry_response = await client.post(
+            f"/api/v1/rooms/{room_code}/join",
+            json={"display_name": "Third Player"},
+        )
+
+        assert retry_response.status_code == 200
+        assert retry_response.json()["player_count"] == 2
+
+        # Verify final room state.
+        details_response = await client.get(
+            f"/api/v1/rooms/{room_code}"
+        )
+
+        assert details_response.status_code == 200
+
+        details = details_response.json()
+
+        assert details["player_count"] == 2
+
+        player_names = {
+            player["display_name"]
+            for player in details["players"]
+        }
+
+        assert player_names == {"Host Player", "Third Player"}
 
 
 
