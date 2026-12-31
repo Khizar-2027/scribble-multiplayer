@@ -48,6 +48,10 @@ from app.repositories.membership_repository import (
     get_memberships_by_room_id,
 )
 
+from app.schemas.room import WebSocketTicketResponse
+from app.api.deps import get_authenticated_membership
+from app.websocket.ticket import ticket_manager
+
 
 router = APIRouter(
     prefix="/api/v1/rooms",
@@ -266,3 +270,23 @@ async def reconnect_room_endpoint(
 
     except RoomClosedError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+
+
+
+@router.post(
+    "/{code}/ws-ticket",
+    response_model=WebSocketTicketResponse,
+)
+async def create_websocket_ticket(
+    code: str,
+    membership_id: uuid.UUID = Depends(get_authenticated_membership),
+):
+    ticket = await ticket_manager.create_ticket(
+        room_code=code,
+        membership_id=membership_id,
+    )
+
+    return WebSocketTicketResponse(
+        ticket=ticket,
+        expires_in=60,
+    )

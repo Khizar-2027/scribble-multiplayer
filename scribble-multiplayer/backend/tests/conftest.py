@@ -1,17 +1,22 @@
+
+import pytest
 import pytest_asyncio
 
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     create_async_engine,
     async_sessionmaker,
     AsyncSession,
 )
 
-from sqlalchemy.engine import make_url
-
+from app.main import app as fastapi_app
+from app.api.deps import get_db
 from app.core.config import get_settings
 from app.db.base import Base
 
 import app.models
+
 
 @pytest_asyncio.fixture
 async def test_engine():
@@ -60,16 +65,31 @@ async def clean_test_data(test_engine):
     yield
 
     async with test_engine.begin() as connection:
-        for table_name in [
-            "guesses",
-            "score_events",
-            "turns",
-            "game_players",
-            "games",
-            "rooms",
-            "room_memberships",
-        ]:
-            await connection.exec_driver_sql(
-                "TRUNCATE TABLE rooms CASCADE"
-            )
-    
+        await connection.exec_driver_sql(
+            "TRUNCATE TABLE rooms CASCADE"
+        )
+
+
+@pytest.fixture
+def test_session_factory(test_engine):
+    return async_sessionmaker(
+        bind=test_engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
+
+
+@pytest.fixture
+def api_client(test_session_factory):
+    async def override_get_db():
+        async with test_session_factory() as session:
+            yield session
+
+    fastapi_app.dependency_overrides[get_db] = override_get_db
+
+    yield AsyncClient(
+        transport=ASGITransport(app=fastapi_app),
+        base_url="http://test",
+    )
+
+    fastapi_app.dependency_overrides.clear()

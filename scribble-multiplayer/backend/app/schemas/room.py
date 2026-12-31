@@ -65,3 +65,7 @@ class RoomLeaveResponse(BaseModel):
     membership_status: Literal["left"]
     host_reassigned: bool
     cleanup_eligible: bool
+
+class WebSocketTicketResponse(BaseModel):
+    ticket: str
+    expires_in: int = 60

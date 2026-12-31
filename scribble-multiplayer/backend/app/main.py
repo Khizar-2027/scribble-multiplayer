@@ -6,6 +6,8 @@ from app.core.config import get_settings, Settings
 
 from app.api.v1.rooms import router as rooms_router
 
+from app.websocket.router import router as websocket_router
+
 app = FastAPI(
     title = get_settings().APP_NAME,
     debug = get_settings().DEBUG,
@@ -20,6 +22,8 @@ app.add_middleware(
 )
 
 app.include_router(rooms_router)
+
+app.include_router(websocket_router)
 
 @app.get("/info")
 async def info(settings: Settings = Depends(get_settings)):
