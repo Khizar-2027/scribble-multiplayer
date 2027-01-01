@@ -4,6 +4,7 @@ import pytest
 
 from app.websocket.manager import ConnectionManager
 
+from unittest.mock import AsyncMock
 
 @pytest.fixture
 def manager():
@@ -155,3 +156,55 @@ async def test_personal_message_removes_failed_connection(manager):
 
     assert websocket_1 not in manager.get_room_connections("ABC123")
     assert websocket_2 in manager.get_room_connections("ABC123")
+
+
+@pytest.mark.asyncio
+async def test_broadcast_does_not_leak_between_rooms():
+    manager = ConnectionManager()
+
+    room_a_socket = AsyncMock()
+    room_b_socket = AsyncMock()
+
+    manager.connections["ROOM_A"]["player_a"].add(room_a_socket)
+    manager.connections["ROOM_B"]["player_b"].add(room_b_socket)
+
+    message = {
+        "type": "player.joined",
+        "payload": {
+            "player_id": "player_c",
+            "display_name": "New Player",
+        },
+    }
+
+    await manager.broadcast("ROOM_A", message)
+
+    room_a_socket.send_json.assert_awaited_once_with(message)
+    room_b_socket.send_json.assert_not_awaited()
+
+@pytest.mark.asyncio
+async def test_broadcast_continues_when_one_socket_fails():
+    manager = ConnectionManager()
+
+    healthy_socket_1 = AsyncMock()
+    failed_socket = AsyncMock()
+    healthy_socket_2 = AsyncMock()
+
+    failed_socket.send_json.side_effect = RuntimeError("Connection lost")
+
+    manager.connections["ROOM_A"]["player_1"].add(healthy_socket_1)
+    manager.connections["ROOM_A"]["player_2"].add(failed_socket)
+    manager.connections["ROOM_A"]["player_3"].add(healthy_socket_2)
+
+    message = {
+        "type": "room.updated",
+        "payload": {"player_count": 3},
+    }
+
+    failed_memberships = await manager.broadcast("ROOM_A", message)
+
+    healthy_socket_1.send_json.assert_awaited_once_with(message)
+    failed_socket.send_json.assert_awaited_once_with(message)
+    healthy_socket_2.send_json.assert_awaited_once_with(message)
+
+    assert failed_memberships == ["player_2"]
+    assert "player_2" not in manager.connections["ROOM_A"]

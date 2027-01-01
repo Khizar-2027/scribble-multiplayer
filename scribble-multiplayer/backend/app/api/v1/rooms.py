@@ -52,12 +52,18 @@ from app.schemas.room import WebSocketTicketResponse
 from app.api.deps import get_authenticated_membership
 from app.websocket.ticket import ticket_manager
 
+from app.websocket.router import manager
+from app.websocket.events import (
+    PLAYER_JOINED,
+    ROOM_UPDATED,
+    create_event,
+    create_player_payload,
+)
 
 router = APIRouter(
     prefix="/api/v1/rooms",
     tags=["Rooms"],
 )
-
 
 @router.post(
     "",
@@ -135,6 +141,31 @@ async def join_room_endpoint(
     player_count = sum(
         membership_item.status != "left"
         for membership_item in memberships
+    )
+
+    # Notify existing players that someone joined.
+    await manager.broadcast(
+        room_code=room.code,
+        message=create_event(
+            PLAYER_JOINED,
+            create_player_payload(
+                membership_id=str(membership.id),
+                display_name=membership.display_name,
+            ),
+        ),
+    )
+
+    # Notify existing players about updated room information.
+    await manager.broadcast(
+        room_code=room.code,
+        message=create_event(
+            ROOM_UPDATED,
+            {
+                "room_code": room.code,
+                "status": room.status,
+                "player_count": player_count,
+            },
+        ),
     )
 
     return RoomJoinResponse(
